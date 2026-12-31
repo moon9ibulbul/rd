@@ -1,0 +1,272 @@
+diff --git a/src/winproc.py b/src/winproc.py
+new file mode 100644
+--- /dev/null
++++ b/src/winproc.py
+@@ -0,0 +1,141 @@
++"""winproc.py - Enumerasi & kill proses Windows tanpa NtQuerySystemInformation.
++
++psutil.Process.name()/exe() di Windows memakai
++NtQuerySystemInformation(SystemProcessIdInformation), yang gagal dengan
++[WinError 87] pada sebagian build Windows / proses terproteksi, dan
++process_iter(attrs) tidak menelan OSError tersebut.
++
++Modul ini memakai EnumProcesses + QueryFullProcessImageNameW.
++"""
++
++from __future__ import annotations
++
++import ctypes
++from ctypes import wintypes
++from typing import Iterator
++
++PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
++PROCESS_TERMINATE = 0x0001
++SYNCHRONIZE = 0x00100000
++STILL_ACTIVE = 259
++MAX_PATH_LONG = 32768
++
++_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++_psapi = ctypes.WinDLL("psapi", use_last_error=True)
++
++_kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
++_kernel32.OpenProcess.restype = wintypes.HANDLE
++_kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
++_kernel32.CloseHandle.restype = wintypes.BOOL
++_kernel32.QueryFullProcessImageNameW.argtypes = (
++    wintypes.HANDLE,
++    wintypes.DWORD,
++    wintypes.LPWSTR,
++    ctypes.POINTER(wintypes.DWORD),
++)
++_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
++_kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
++_kernel32.TerminateProcess.restype = wintypes.BOOL
++_kernel32.GetExitCodeProcess.argtypes = (
++    wintypes.HANDLE,
++    ctypes.POINTER(wintypes.DWORD),
++)
++_kernel32.GetExitCodeProcess.restype = wintypes.BOOL
++_kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
++_kernel32.WaitForSingleObject.restype = wintypes.DWORD
++_psapi.EnumProcesses.argtypes = (
++    ctypes.POINTER(wintypes.DWORD),
++    wintypes.DWORD,
++    ctypes.POINTER(wintypes.DWORD),
++)
++_psapi.EnumProcesses.restype = wintypes.BOOL
++
++
++def _enum_pids() -> list[int]:
++    capacity = 1024
++    while True:
++        buf = (wintypes.DWORD * capacity)()
++        needed = wintypes.DWORD()
++        if not _psapi.EnumProcesses(buf, ctypes.sizeof(buf), ctypes.byref(needed)):
++            return []
++        count = needed.value // ctypes.sizeof(wintypes.DWORD)
++        if count < capacity or capacity >= 65536:
++            return [buf[i] for i in range(count)]
++        capacity *= 2
++
++
++def _image_path(pid: int) -> str | None:
++    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
++    if not handle:
++        return None
++    try:
++        size = wintypes.DWORD(MAX_PATH_LONG)
++        buf = ctypes.create_unicode_buffer(size.value)
++        if not _kernel32.QueryFullProcessImageNameW(
++            handle, 0, buf, ctypes.byref(size)
++        ):
++            return None
++        return buf.value
++    finally:
++        _kernel32.CloseHandle(handle)
++
++
++def iter_processes() -> Iterator[tuple[int, str]]:
++    """Yield (pid, nama exe) untuk setiap proses yang bisa dibuka."""
++    for pid in _enum_pids():
++        if pid == 0:
++            continue
++        path = _image_path(pid)
++        if not path:
++            continue
++        name = path.rsplit("\\", 1)[-1]
++        if name:
++            yield pid, name
++
++
++def pids_by_name(name: str) -> list[int]:
++    target = name.casefold()
++    return [pid for pid, exe in iter_processes() if exe.casefold() == target]
++
++
++def is_running(name: str) -> bool:
++    target = name.casefold()
++    return any(exe.casefold() == target for _pid, exe in iter_processes())
++
++
++def is_alive(pid: int) -> bool:
++    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
++    if not handle:
++        return False
++    try:
++        code = wintypes.DWORD()
++        if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
++            return False
++        return code.value == STILL_ACTIVE
++    finally:
++        _kernel32.CloseHandle(handle)
++
++
++def terminate(pid: int, wait: float = 2.0) -> bool:
++    handle = _kernel32.OpenProcess(
++        PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
++        False,
++        pid,
++    )
++    if not handle:
++        return False
++    try:
++        if not _kernel32.TerminateProcess(handle, 1):
++            return False
++        _kernel32.WaitForSingleObject(handle, int(wait * 1000))
++        return True
++    finally:
++        _kernel32.CloseHandle(handle)
++
++
++def terminate_all(name: str, wait: float = 2.0) -> list[int]:
++    killed: list[int] = []
++    for pid in pids_by_name(name):
++        if terminate(pid, wait):
++            killed.append(pid)
++    return killed
+diff --git a/src/inject.py b/src/inject.py
+--- a/src/inject.py
++++ b/src/inject.py
+@@ -32,9 +32,10 @@
+ match platform.system():
+     case "Windows":
+         import winreg
++        import winproc
+ 
+         IS_WINDOWS = True
+     case "Darwin":
+         import plistlib
+ 
+         IS_WINDOWS = False
+@@ -55,29 +56,45 @@
+ def terminate_process(name: str) -> bool:
+     """Terminate a running process by name.
+ 
+     Args:
+         name: The name of the process to terminate (e.g., "Ridibooks.exe").
+ 
+     Returns:
+         bool: True if termination was successful, False otherwise.
+     """
++    if IS_WINDOWS:
++        try:
++            killed = winproc.terminate_all(name)
++        except OSError as e:
++            logger.error("Failed to terminate process %s: %s", name, e)
++            return False
++        if not killed:
++            logger.info("No process with name %s was found", name)
++            return False
++        for pid in killed:
++            logger.info("Successfully terminated process %s (PID: %s)", name, pid)
++        return True
++
+     terminated = False
+     try:
+-        for proc in psutil.process_iter(["name"]):
+-            if proc.info["name"] != name:
+-                continue
+-            proc.terminate()
+-            try:
+-                proc.wait(timeout=0.5)
+-            except psutil.TimeoutExpired:
+-                proc.kill()
+-
+-            terminated = True
+-            logger.info("Successfully terminated process %s (PID: %s)", name, proc.pid)
+-
++        for proc in psutil.process_iter():
++            try:
++                if proc.name() != name:
++                    continue
++                proc.terminate()
++                try:
++                    proc.wait(timeout=0.5)
++                except psutil.TimeoutExpired:
++                    proc.kill()
++                terminated = True
++                logger.info(
++                    "Successfully terminated process %s (PID: %s)", name, proc.pid
++                )
++            except (psutil.NoSuchProcess, psutil.AccessDenied,
++                    psutil.ZombieProcess, OSError) as e:
++                logger.debug("Skipping PID %s: %s", proc.pid, e)
+         if not terminated:
+             logger.info("No process with name %s was found", name)
+-
+-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess) as e:
++    except OSError as e:
+         logger.error("Failed to terminate process %s: %s", name, e)
+     return terminated
+@@ -180,16 +197,29 @@
+ def is_process_running(name: str) -> bool:
+     """Check if a process with the given name is running.
+ 
+     Args:
+         name: The name of the process to check (e.g., "Ridibooks.exe").
+ 
+     Returns:
+         bool: True if the process is running, False otherwise.
++
++    On Windows this bypasses psutil.name(), which can raise
++    OSError: [WinError 87] from NtQuerySystemInformation.
+     """
++    if IS_WINDOWS:
++        try:
++            return winproc.is_running(name)
++        except OSError as e:
++            logger.debug("Native process scan failed (%s), falling back", e)
++
+     try:
+-        return any(
+-            proc.info.get("name") == name for proc in psutil.process_iter(["name"])
+-        )
+-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess) as e:
++        for proc in psutil.process_iter():
++            try:
++                if proc.name() == name:
++                    return True
++            except (psutil.NoSuchProcess, psutil.AccessDenied,
++                    psutil.ZombieProcess, OSError) as e:
++                logger.debug("Skipping PID %s: %s", proc.pid, e)
++    except OSError as e:
+         logger.error("Failed to check if process %s is running: %s", name, e)
+-        return False
++    return False
+@@ -836,4 +866,5 @@
+     parser.add_argument(
+         "--no-log",
++        action="store_true",
+         help="Disable logging to file",
+     )
+diff --git a/run/windows/build.bat b/run/windows/build.bat
+--- a/run/windows/build.bat
++++ b/run/windows/build.bat
+@@ -15,6 +15,6 @@
+ 
+ pushd "%WORKSPACE%src"
+ 
+-call nuitka --standalone --onefile --follow-imports --clang --lto=yes --remove-output --assume-yes-for-downloads --python-flag=nosite --python-flag=noasserts --windows-console-mode=disable --include-package=websockets --include-data-dir=scripts=scripts --output-dir="%OUTPUT_DIR%" inject.py
++call nuitka --standalone --onefile --follow-imports --clang --lto=yes --remove-output --assume-yes-for-downloads --python-flag=nosite --python-flag=noasserts --windows-console-mode=disable --include-package=websockets --include-module=winproc --include-data-dir=scripts=scripts --output-dir="%OUTPUT_DIR%" inject.py
+ 
+ popd
