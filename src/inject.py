@@ -52,6 +52,8 @@ APP_PATH: Path = (
 
 logger = logging.getLogger("ridi_injector")
 
+BUILD_TAG = "winproc-1"
+
 
 def terminate_process(name: str) -> bool:
     """Terminate a running process by name.
@@ -207,10 +209,11 @@ def is_process_running(name: str) -> bool:
     OSError: [WinError 87] from NtQuerySystemInformation.
     """
     if IS_WINDOWS:
+        logger.info("[proc] scan native untuk %s", name)
         try:
             return winproc.is_running(name)
         except OSError as e:
-            logger.debug("Native process scan failed (%s), falling back", e)
+            logger.warning("[proc] scan native gagal (%s), fallback psutil", e)
 
     try:
         for proc in psutil.process_iter():
@@ -219,7 +222,7 @@ def is_process_running(name: str) -> bool:
                     return True
             except (psutil.NoSuchProcess, psutil.AccessDenied,
                     psutil.ZombieProcess, OSError) as e:
-                logger.debug("Skipping PID %s: %s", proc.pid, e)
+                logger.warning("Skipping PID %s: %s", proc.pid, e)
     except OSError as e:
         logger.error("Failed to check if process %s is running: %s", name, e)
     return False
@@ -811,6 +814,7 @@ class RidiProcess:
 
 async def main() -> None:
     """Main function - start or connect to RidiBooks and inject custom code."""
+    logger.info("Build tag: %s", BUILD_TAG)
     # Initialize debug port and URL
     debug_port = get_free_port()
     logger.info("Debug port: %d", debug_port)
