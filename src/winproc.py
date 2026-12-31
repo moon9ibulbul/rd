@@ -1,12 +1,4 @@
-"""winproc.py - Enumerasi & kill proses Windows tanpa NtQuerySystemInformation.
-
-psutil.Process.name()/exe() di Windows memakai
-NtQuerySystemInformation(SystemProcessIdInformation), yang gagal dengan
-[WinError 87] pada sebagian build Windows / proses terproteksi, dan
-process_iter(attrs) tidak menelan OSError tersebut.
-
-Modul ini memakai EnumProcesses + QueryFullProcessImageNameW.
-"""
+"""winproc.py - Enumerasi & kill proses Windows tanpa NtQuerySystemInformation."""
 
 from __future__ import annotations
 
@@ -19,6 +11,7 @@ PROCESS_TERMINATE = 0x0001
 SYNCHRONIZE = 0x00100000
 STILL_ACTIVE = 259
 MAX_PATH_LONG = 32768
+TH32CS_SNAPPROCESS = 0x00000002
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -51,6 +44,35 @@ _psapi.EnumProcesses.argtypes = (
 _psapi.EnumProcesses.restype = wintypes.BOOL
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+_kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_kernel32.Process32FirstW.argtypes = (
+    wintypes.HANDLE,
+    ctypes.POINTER(PROCESSENTRY32W),
+)
+_kernel32.Process32FirstW.restype = wintypes.BOOL
+_kernel32.Process32NextW.argtypes = (
+    wintypes.HANDLE,
+    ctypes.POINTER(PROCESSENTRY32W),
+)
+_kernel32.Process32NextW.restype = wintypes.BOOL
+
+
 def _enum_pids() -> list[int]:
     capacity = 1024
     while True:
@@ -81,7 +103,6 @@ def _image_path(pid: int) -> str | None:
 
 
 def iter_processes() -> Iterator[tuple[int, str]]:
-    """Yield (pid, nama exe) untuk setiap proses yang bisa dibuka."""
     for pid in _enum_pids():
         if pid == 0:
             continue
@@ -139,3 +160,29 @@ def terminate_all(name: str, wait: float = 2.0) -> list[int]:
         if terminate(pid, wait):
             killed.append(pid)
     return killed
+
+
+def iter_snapshot() -> Iterator[tuple[int, int, str]]:
+    snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return
+        while True:
+            yield entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile
+            if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+    finally:
+        _kernel32.CloseHandle(snap)
+
+
+def children_of(ppid: int, name: str) -> list[int]:
+    target = name.casefold()
+    return [
+        pid
+        for pid, parent, exe in iter_snapshot()
+        if parent == ppid and exe.casefold() == target
+    ]

@@ -10,6 +10,8 @@ import argparse
 import asyncio
 import json
 import logging
+import struct
+import os
 from pathlib import Path
 import re
 import socket
@@ -56,14 +58,7 @@ BUILD_TAG = "winproc-1"
 
 
 def terminate_process(name: str) -> bool:
-    """Terminate a running process by name.
-
-    Args:
-        name: The name of the process to terminate (e.g., "Ridibooks.exe").
-
-    Returns:
-        bool: True if termination was successful, False otherwise.
-    """
+    """Terminate a running process by name."""
     if IS_WINDOWS:
         try:
             killed = winproc.terminate_all(name)
@@ -197,17 +192,7 @@ def get_free_port() -> int:
 
 
 def is_process_running(name: str) -> bool:
-    """Check if a process with the given name is running.
-
-    Args:
-        name: The name of the process to check (e.g., "Ridibooks.exe").
-
-    Returns:
-        bool: True if the process is running, False otherwise.
-
-    On Windows this bypasses psutil.name(), which can raise
-    OSError: [WinError 87] from NtQuerySystemInformation.
-    """
+    """Check if a process with the given name is running."""
     if IS_WINDOWS:
         logger.info("[proc] scan native untuk %s", name)
         try:
@@ -229,11 +214,7 @@ def is_process_running(name: str) -> bool:
 
 
 def get_ridi_path() -> str | None:
-    """[platform-specific-windows] Get the installation path of RidiBooks from Windows registry.
-
-    Returns:
-        str | None: Path to RidiBooks executable or None if not found.
-    """
+    """[windows] Get the installation path of RidiBooks from the registry."""
     if not IS_WINDOWS:
         return RIDI
     try:
@@ -244,15 +225,17 @@ def get_ridi_path() -> str | None:
         winreg.CloseKey(key)
 
         match = re.match(r'^(?:"([^"]+)"|([^\s"]+))', value.strip())
-        return match and (match.group(1) or match.group(2))
+        resolved = match and (match.group(1) or match.group(2))
+        if resolved and Path(resolved).name.casefold() != RIDI.casefold():
+            logger.warning(
+                "Registry menunjuk ke %s, bukan %s - argumen port bisa hilang",
+                Path(resolved).name,
+                RIDI,
+            )
+        return resolved
     except (OSError, re.error) as e:
         logger.error("Failed to get RidiBooks path from registry: %s", e)
         return None
-
-
-#
-# Platform-specific functions
-#
 
 
 def sudo_run(command: str) -> None:
@@ -706,37 +689,49 @@ class RidiProcess:
     """Context manager for handling RidiBooks process lifecycle."""
 
     def __init__(self, path: str, debug_port: int):
-        """Initialize RidiBooks process handler.
-
-        Args:
-            path: Path to the RidiBooks executable.
-            debug_port: Port to use for Chrome DevTools debugging.
-        """
+        """Initialize RidiBooks process handler."""
+        self.path = path
+        self.debug_port = debug_port
+        self.debug_url = f"http://127.0.0.1:{debug_port}/json"
         self.command = (
             f'"{path}"' if IS_WINDOWS else f"open -a {RIDI} --args"
         ) + f" --remote-debugging-port={debug_port}"
         self.process = None
 
     async def __aenter__(self) -> subprocess.Popen:
-        """Start the RidiBooks process.
-
-        Returns:
-            subprocess.Popen: The process object.
-        """
-        logger.info("[RidiBooks] Starting RidiBooks with command: %s", self.command)
-        self.process = subprocess.Popen(
-            self.command,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-
-        await asyncio.sleep(0.5)
-
+        """Start the RidiBooks process."""
         if IS_WINDOWS:
-            pid = self.process.pid
+            # shell=False: dengan shell, self.process.pid adalah cmd.exe, jadi
+            # Frida menginjeksi proses yang salah dan remote-debugging.js
+            # (butuh require("electron") di main process) tidak pernah jalan.
+            logger.info("[RidiBooks] Starting RidiBooks: %s", self.command)
+            self.process = subprocess.Popen(
+                [self.path, f"--remote-debugging-port={self.debug_port}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            pid = None
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                candidates = winproc.children_of(os.getpid(), RIDI)
+                if candidates:
+                    pid = candidates[0]
+                    break
+            if pid is None:
+                logger.error("[RidiBooks] Failed to find Ridibooks process")
+                raise RuntimeError("Failed to find Ridibooks process")
         else:
+            logger.info("[RidiBooks] Starting RidiBooks with command: %s", self.command)
+            self.process = subprocess.Popen(
+                self.command,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            await asyncio.sleep(0.5)
             pids = [
                 proc.info["pid"]
                 for proc in psutil.process_iter(["pid", "name"])
@@ -750,15 +745,24 @@ class RidiProcess:
         if not REMOTE_DEBUGGING_JS:
             logger.error("[RidiBooks] Failed to read remote debugging script")
             raise RuntimeError("Failed to read remote debugging script")
-        logger.debug("[RidiBooks] Injecting into RidiBooks process pid: %s", pid)
+
+        logger.info("[RidiBooks] Injecting into RidiBooks process pid: %s", pid)
         try:
             frida.attach(pid).create_script(REMOTE_DEBUGGING_JS).load()
+            logger.info("[RidiBooks] Frida attach OK (pid %s)", pid)
         except frida.ProcessNotFoundError as e:
             logger.error("RidiBooks process not found for injection")
-            raise RuntimeError("RidiBooks process not found for injection") from e
-        logger.debug("[RidiBooks] Injected into RidiBooks process pid: %s", pid)
+            raise RuntimeError("Ridibooks process not found for injection") from e
+        except Exception as e:
+            logger.warning(
+                "[RidiBooks] Frida gagal (%s) - lanjut tanpa patch devTools", e
+            )
 
-        # Start tasks to capture process output
+        if await wait_for(lambda: get_debuggers(self.debug_url) is not None, 50):
+            logger.info("[RidiBooks] Debug port %d terbuka", self.debug_port)
+        else:
+            logger.warning("[RidiBooks] Debug port %d tidak terbuka", self.debug_port)
+
         asyncio.create_task(
             self._log_process_output(self.process.stdout, logging.DEBUG)
         )
@@ -881,6 +885,11 @@ if __name__ == "__main__":
 
     # Configure logger
     setup_logger(args.log_level, None if args.no_log else args.log_file)
+    logger.info(
+        "Arsitektur injector: %s / Python %d-bit",
+        platform.machine(),
+        struct.calcsize("P") * 8,
+    )
 
     if not IS_WINDOWS:
         try:
